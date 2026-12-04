@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 import time
+from threading import Event
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +18,50 @@ from app.google_drive import DriveLoadItemStatus, DriveLoadStatus, DriveUserErro
 class _FakeCacheData:
     def clear(self) -> None:
         return None
+
+
+class SalesParseIsolationTests(unittest.TestCase):
+    def test_partial_sales_import_does_not_publish_or_cache_sales(self) -> None:
+        candidates = [
+            google_drive.DriveFileCandidate(
+                google_drive.DriveFileMetadata(str(index), f"sales-{index}.xlsx", None),
+                None, None, None, "",
+            )
+            for index in range(2)
+        ]
+        old = pd.DataFrame({"Sales Amount": [1.0]})
+        state = {"clean_data": old}
+        imported = google_drive.ImportResult(pd.DataFrame(), pd.DataFrame(), {}, "", {})
+        with patch.object(google_drive, "_get_streamlit", return_value=SimpleNamespace(session_state=state)), patch.object(
+            google_drive, "list_drive_excel_candidates_from_folders", return_value=candidates
+        ), patch.object(google_drive, "_read_cache_metadata", return_value={}), patch.object(
+            google_drive, "CACHE_SALES_PATH", SimpleNamespace(exists=lambda: False)
+        ), patch.object(google_drive, "download_drive_file", return_value=BytesIO()), patch.object(
+            google_drive, "_run_blocking_stage", side_effect=[imported, ValueError("invalid workbook")]
+        ), patch.object(google_drive, "_validate_sales_result"), patch.object(google_drive, "_write_sales_cache") as write:
+            with self.assertRaisesRegex(DriveUserError, "invalid workbook"):
+                google_drive._load_sales_file(None, SimpleNamespace(folder_id="root"), True)
+        self.assertIs(old, state["clean_data"])
+        write.assert_not_called()
+
+    def test_timed_out_worker_blocks_overlapping_sales_parse(self) -> None:
+        started = Event()
+        release = Event()
+
+        def parse():
+            started.set()
+            release.wait(3)
+
+        try:
+            with self.assertRaises(google_drive._StageTimeout):
+                google_drive._run_with_thread_timeout("sales_parse", 0.1, parse)
+            self.assertTrue(started.is_set())
+            with self.assertRaises(DriveUserError):
+                google_drive._run_with_thread_timeout("sales_parse", 1, lambda: self.fail("overlapping parse"))
+        finally:
+            release.set()
+            self.assertTrue(google_drive._sales_parse_lock.acquire(timeout=3))
+            google_drive._sales_parse_lock.release()
 
 
 class _FakeStreamlit:
@@ -442,6 +487,18 @@ class DriveStartupLoadingTests(unittest.TestCase):
         self.assertTrue(rendered)
         self.assertFalse(self.fake_st.session_state["drive_refresh_in_progress"])
         self.assertIn("Google Drive 数据加载失败", self.fake_st.session_state["drive_refresh_message"])
+
+    def test_failed_load_keeps_retry_button_and_reason(self) -> None:
+        key = "drive_main_load_button"
+        self.fake_st.button_clicks[key] = True
+        with patch.object(google_drive, "refresh_drive_data_transaction", return_value=(None, "销售文件解析超时")):
+            google_drive.render_drive_data_load_prompt()
+
+        self.fake_st.button_clicks[key] = False
+        google_drive.render_drive_data_load_prompt()
+        self.assertFalse(self.fake_st.button_calls[-1]["disabled"])
+        self.assertFalse(self.fake_st.rerun_called)
+        self.assertEqual("销售文件解析超时", self.fake_st.session_state["drive_refresh_message"])
 
     def test_load_prompt_timeout_releases_refresh_lock(self) -> None:
         self.fake_st.button_clicks["drive_main_load_button"] = True

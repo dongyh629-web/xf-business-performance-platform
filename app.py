@@ -83,10 +83,9 @@ def render_home_page() -> None:
         st.markdown("## 欢迎使用 XF Business Performance Platform")
         if not drive_status.configured:
             st.info("Google Drive 尚未配置。请配置 Streamlit Secrets，或使用左侧手动上传销售明细。")
-        elif drive_status.sales.status == "failed":
-            st.warning(drive_status.sales.message)
-            st.info("当前暂无销售数据，可使用左侧手动上传销售明细作为备用。")
         else:
+            if drive_status.sales.status == "failed":
+                st.warning(drive_status.sales.message)
             render_drive_data_load_prompt()
         st.stop()
 

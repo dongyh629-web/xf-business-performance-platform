@@ -92,16 +92,18 @@ SALES_REFRESH_CORE_KEYS = {
 REFRESH_STATE_PREFIXES = ("drive_sales_", "sales_drive_", "drive_cost_", "cost_snapshot", "drive_credit_", "credit_", "drive_target_", "target_")
 TARGET_MANAGEMENT_WIDGET_PREFIXES = ("target_editor_", "target_annual_input_")
 SUCCESSFUL_REFRESH_STATUSES = {"loaded", "cached", "unchanged"}
-REFRESH_TRANSACTION_TIMEOUT_SECONDS = 180
+REFRESH_TRANSACTION_TIMEOUT_SECONDS = 900
 REFRESH_STALE_LOCK_SECONDS = 120
 DRIVE_CONNECT_TIMEOUT_SECONDS = 5
 DRIVE_READ_TIMEOUT_SECONDS = 30
 DRIVE_CREDENTIALS_REFRESH_TIMEOUT_SECONDS = 20
-SALES_STAGE_TIMEOUT_SECONDS = 150
+SALES_STAGE_TIMEOUT_SECONDS = 600
+BUSINESS_FILES_TIMEOUT_SECONDS = 720
 TARGET_STAGE_TIMEOUT_SECONDS = 45
 COST_STAGE_TIMEOUT_SECONDS = 75
 CREDIT_STAGE_TIMEOUT_SECONDS = 60
-SALES_PARSE_TIMEOUT_SECONDS = 90
+SALES_PARSE_TIMEOUT_SECONDS = 300
+_sales_parse_lock = threading.Lock()
 TARGET_PARSE_TIMEOUT_SECONDS = 30
 COST_PARSE_TIMEOUT_SECONDS = 30
 CREDIT_PARSE_TIMEOUT_SECONDS = 30
@@ -265,6 +267,10 @@ class _StageTimeout(RuntimeError):
     pass
 
 
+class _SalesParseUnavailable(DriveUserError):
+    pass
+
+
 def _timeout_message(stage: str, timeout_seconds: int) -> str:
     return f"{stage} 超过 {timeout_seconds} 秒未完成。"
 
@@ -285,9 +291,19 @@ def _run_with_signal_timeout(stage: str, timeout_seconds: int, operation: Callab
 
 
 def _run_with_thread_timeout(stage: str, timeout_seconds: int, operation: Callable[[], T]) -> T:
+    guarded = stage == "sales_parse"
+    if guarded and not _sales_parse_lock.acquire(blocking=False):
+        raise _SalesParseUnavailable("仍有销售文件正在解析，请等待该任务结束后重试。")
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"xf-{stage}")
-    future = executor.submit(operation)
     try:
+        try:
+            future = executor.submit(operation)
+        except BaseException:
+            if guarded:
+                _sales_parse_lock.release()
+            raise
+        if guarded:
+            future.add_done_callback(lambda _: _sales_parse_lock.release())
         return future.result(timeout=timeout_seconds)
     except FutureTimeoutError as exc:
         future.cancel()
@@ -311,6 +327,8 @@ def _run_blocking_stage(stage: str, timeout_seconds: int, operation: Callable[[]
         return result
     except _StageTimeout as exc:
         logger.warning("%s_failed elapsed_seconds=%.3f error_type=Timeout", stage, _elapsed_seconds(start))
+        if stage == "sales_parse":
+            raise _SalesParseUnavailable("销售文件解析超时，本轮已停止。请等待解析资源释放后重试。") from exc
         raise DriveUserError(f"{stage} 超时，请稍后重试。") from exc
     except DriveUserError:
         logger.warning("%s_failed elapsed_seconds=%.3f error_type=DriveUserError", stage, _elapsed_seconds(start))
@@ -359,6 +377,7 @@ def _sales_cache_matches_manifest(manifest_signature: str, cache_metadata: dict[
     return (
         cache_metadata.get("cache_version") == DRIVE_CACHE_VERSION
         and cache_metadata.get("sales_manifest_signature") == manifest_signature
+        and not (cache_metadata.get("sales_merge_stats") or {}).get("failed_files")
     )
 
 
@@ -370,6 +389,9 @@ def _restore_sales_cache(metadata: DriveFileMetadata | None = None) -> bool:
         clean = pd.read_parquet(CACHE_SALES_PATH)
         with CACHE_SALES_EXTRAS_PATH.open("rb") as handle:
             extras = pickle.load(handle)
+        if (extras.get("merge_stats") or {}).get("failed_files"):
+            logger.warning("sales_cache_restore_skipped reason=incomplete_snapshot_manifest")
+            return False
         result = ImportResult(
             raw=pd.DataFrame(columns=extras.get("source_columns", [])),
             clean=clean,
@@ -1741,6 +1763,8 @@ def store_target_workbook_in_session(
 def _load_sales_file(service, config: DriveConfig, force: bool) -> DriveLoadItemStatus:
     st = _get_streamlit()
     stage_start = _timer()
+    if _sales_parse_lock.locked():
+        raise _SalesParseUnavailable("仍有销售文件正在解析，请等待该任务结束后重试。")
     if (
         not force
         and st.session_state.get("sales_source_type") == "manual"
@@ -1773,7 +1797,11 @@ def _load_sales_file(service, config: DriveConfig, force: bool) -> DriveLoadItem
         force,
         _safe_file_id(str(current_signature) if current_signature else None),
     )
-    if st.session_state.get("clean_data") is not None and current_signature == manifest_signature:
+    if (
+        st.session_state.get("clean_data") is not None
+        and current_signature == manifest_signature
+        and not st.session_state.get("drive_sales_failed_files")
+    ):
         st.session_state["drive_sales_status"] = "已是最新"
         return DriveLoadItemStatus("unchanged", "当前已是最新数据。", MERGED_SALES_FILE_NAME, None, manifest_signature)
 
@@ -1791,8 +1819,13 @@ def _load_sales_file(service, config: DriveConfig, force: bool) -> DriveLoadItem
         except Exception:
             previous_clean = None
     logger.info("Google Drive sales candidate attempt order: %s", [candidate.metadata.name for candidate in candidates])
-    for candidate in candidates:
-        _raise_if_stage_timeout(stage_start, "sales_load", SALES_STAGE_TIMEOUT_SECONDS)
+    for index, candidate in enumerate(candidates):
+        remaining_candidates = len(candidates) - index - 1
+        try:
+            _raise_if_stage_timeout(stage_start, "sales_load", SALES_STAGE_TIMEOUT_SECONDS)
+        except DriveUserError:
+            logger.warning("sales_candidates_stopped remaining_candidates=%s", remaining_candidates + 1)
+            raise
         metadata = candidate.metadata
         try:
             candidate_start = _timer()
@@ -1802,7 +1835,7 @@ def _load_sales_file(service, config: DriveConfig, force: bool) -> DriveLoadItem
                 metadata.modified_time,
                 _date_text(candidate.filename_date),
             )
-            logger.info("sales_download_started file_name=%s", metadata.name)
+            logger.info("sales_download_started file_name=%s size_bytes=%s remaining_candidates=%s", metadata.name, metadata.size, remaining_candidates)
             content = download_drive_file(service, metadata.file_id).getvalue()
             logger.info("sales_download_completed file_name=%s elapsed_seconds=%.3f bytes=%s", metadata.name, _elapsed_seconds(candidate_start), len(content))
             parse_start = _timer()
@@ -1814,22 +1847,28 @@ def _load_sales_file(service, config: DriveConfig, force: bool) -> DriveLoadItem
             )
             _validate_sales_result(result)
             logger.info("sales_parse_completed file_name=%s elapsed_seconds=%.3f rows=%s", metadata.name, _elapsed_seconds(parse_start), len(result.clean))
+        except _SalesParseUnavailable as exc:
+            logger.warning("sales_candidate_aborted file_name=%s reason=%s remaining_candidates=%s", metadata.name, exc, remaining_candidates)
+            raise
         except ValueError as exc:
             failures.append(f"{metadata.name}: {exc}")
-            logger.warning("Google Drive sales candidate rejected file_name=%s reason=%s", metadata.name, exc.__class__.__name__)
+            logger.warning("Google Drive sales candidate rejected file_name=%s reason=%s remaining_candidates=%s", metadata.name, exc, remaining_candidates)
             continue
         except DriveUserError as exc:
             failures.append(f"{metadata.name}: {exc}")
-            logger.warning("Google Drive sales candidate rejected file_name=%s reason=%s", metadata.name, exc.__class__.__name__)
+            logger.warning("Google Drive sales candidate rejected file_name=%s reason=%s remaining_candidates=%s", metadata.name, exc, remaining_candidates)
             continue
         except Exception as exc:
             failures.append(f"{metadata.name}: 解析失败（{exc.__class__.__name__}: {exc}）")
-            logger.exception("Google Drive sales parse failed file_name=%s", metadata.name)
+            logger.exception("Google Drive sales parse failed file_name=%s remaining_candidates=%s", metadata.name, remaining_candidates)
             continue
         _raise_if_stage_timeout(stage_start, "sales_load", SALES_STAGE_TIMEOUT_SECONDS)
         # The merged import only uses raw column names for metadata.
         result.raw = result.raw.iloc[:0].copy()
         imported_results.append((candidate, result))
+
+    if failures:
+        raise DriveUserError("销售快照未完整加载：" + "；".join(failures))
 
     if imported_results:
         _show_refresh_stage("正在合并销售快照…")
@@ -1913,12 +1952,8 @@ def _load_sales_file(service, config: DriveConfig, force: bool) -> DriveLoadItem
         _set_drive_sales_merge_success(result, candidates, manifest_signature, merge_stats)
         _show_refresh_stage("正在建立销售数据缓存…")
         _write_sales_cache(None, result, manifest, manifest_signature, merge_stats)
-        if failures:
-            st.session_state["drive_sales_status"] = "部分文件失败"
-            st.session_state["drive_sales_failure_details"] = failures
-        else:
-            st.session_state.pop("drive_sales_failure_details", None)
-            st.session_state.pop("drive_sales_content_warning", None)
+        st.session_state.pop("drive_sales_failure_details", None)
+        st.session_state.pop("drive_sales_content_warning", None)
         logger.info(
             "sales_loaded_summary source_file=%s rows=%s completed_date_max=%s loaded_files=%s input_rows=%s duplicate_rows_removed=%s new_records=%s earliest=%s latest=%s failed=%s",
             MERGED_SALES_FILE_NAME,
@@ -1937,8 +1972,6 @@ def _load_sales_file(service, config: DriveConfig, force: bool) -> DriveLoadItem
             f"合并前 {input_rows:,} 行，去重后 {len(deduped_clean):,} 行，"
             f"本次新增 {new_records:,} 行。"
         )
-        if failures:
-            message = f"{message} 部分文件读取失败：{'；'.join(failures)}"
         return DriveLoadItemStatus("loaded", message, MERGED_SALES_FILE_NAME, None, manifest_signature)
 
     if st.session_state.get("clean_data") is not None:
@@ -2507,7 +2540,7 @@ def refresh_drive_data_transaction() -> tuple[DriveLoadStatus | None, str]:
     business_stage_start = _timer()
     try:
         refreshed = load_drive_business_files(force=True)
-        _raise_if_stage_timeout(business_stage_start, "business_files_load", SALES_STAGE_TIMEOUT_SECONDS + TARGET_STAGE_TIMEOUT_SECONDS)
+        _raise_if_stage_timeout(business_stage_start, "business_files_load", BUSINESS_FILES_TIMEOUT_SECONDS)
     except Exception:
         _restore_refresh_state(previous_state)
         raise
@@ -2614,7 +2647,8 @@ def render_drive_data_load_prompt(
             st.error(st.session_state["drive_refresh_message"])
     except Exception as exc:
         logger.exception("Main Drive data load prompt failed")
-        st.session_state["drive_refresh_message"] = f"Google Drive 数据加载失败：{exc.__class__.__name__}"
+        reason = str(exc) if isinstance(exc, DriveUserError) else exc.__class__.__name__
+        st.session_state["drive_refresh_message"] = f"Google Drive 数据加载失败：{reason}"
         st.error("Google Drive 数据加载失败，请稍后重试。已有旧数据不会被清空。")
         st.caption(st.session_state["drive_refresh_message"])
     finally:

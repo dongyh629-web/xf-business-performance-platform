@@ -6,6 +6,7 @@ from typing import Iterable
 
 import pandas as pd
 import logging
+from time import perf_counter
 
 from app.config import (
     CUSTOMER_CODE_CANDIDATES,
@@ -351,10 +352,16 @@ def import_excel(excel_file) -> ImportResult:
     file_name = getattr(excel_file, "name", "unknown")
     try:
         logger.info("Import started file=%s stage=read_excel", file_name)
+        started = perf_counter()
         raw, sheet_name = read_unleashed_excel(excel_file)
+        logger.info("sales_excel_read_completed file=%s elapsed_seconds=%.3f rows=%s", file_name, perf_counter() - started, len(raw))
         logger.info("Import file=%s stage=clean_sales_data sheet=%s", file_name, sheet_name)
+        started = perf_counter()
         clean, quality = clean_sales_data(raw)
+        logger.info("sales_excel_clean_completed file=%s elapsed_seconds=%.3f rows=%s", file_name, perf_counter() - started, len(clean))
+        started = perf_counter()
         comparison = _comparison(raw, clean, clean.get("Would Drop Under Old Dedup", pd.Series(False, index=clean.index)), quality["主业绩日期"])
+        logger.info("sales_excel_comparison_completed file=%s elapsed_seconds=%.3f", file_name, perf_counter() - started)
         return ImportResult(raw=raw, clean=clean, quality=quality, sheet_name=sheet_name, comparison=comparison)
     except Exception:
         logger.exception("Excel import failed file=%s", file_name)
