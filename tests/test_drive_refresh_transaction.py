@@ -52,6 +52,11 @@ class _FakeStreamlit:
             return False
         return bool(self.button_clicks.get(str(kwargs.get("key") or label), False))
 
+    def empty(self):
+        from unittest.mock import Mock
+
+        return Mock()
+
     def spinner(self, message: str):
         self.messages.append(("spinner", message))
         return self
@@ -415,7 +420,12 @@ class DriveStartupLoadingTests(unittest.TestCase):
 
     def test_load_prompt_click_triggers_single_refresh_and_rerun(self) -> None:
         self.fake_st.button_clicks["drive_main_load_button"] = True
-        with patch.object(google_drive, "refresh_drive_data_transaction", return_value=(_status("loaded"), "加载完成")) as refresh:
+
+        def load():
+            self.fake_st.session_state["clean_data"] = pd.DataFrame({"Sales Amount": [1.0]})
+            return _status("loaded"), "加载完成"
+
+        with patch.object(google_drive, "refresh_drive_data_transaction", side_effect=load) as refresh:
             rendered = google_drive.render_drive_data_load_prompt()
 
         self.assertTrue(rendered)

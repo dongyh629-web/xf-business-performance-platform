@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
 from io import BytesIO
@@ -40,6 +41,13 @@ from app.target_metrics import XFTargetWorkbook, parse_xf_target_workbook
 
 
 logger = logging.getLogger(__name__)
+_refresh_progress: ContextVar[Callable[[str], None] | None] = ContextVar("drive_progress", default=None)
+
+
+def _show_refresh_stage(message: str) -> None:
+    update = _refresh_progress.get()
+    if update is not None:
+        update(message)
 
 DRIVE_SOURCE_LABEL = "Google Drive"
 MANUAL_SOURCE_LABEL = "本次会话手动上传"
@@ -291,6 +299,8 @@ def _run_with_thread_timeout(stage: str, timeout_seconds: int, operation: Callab
 def _run_blocking_stage(stage: str, timeout_seconds: int, operation: Callable[[], T]) -> T:
     """Run a blocking parse stage with a bounded wait and user-safe timeout."""
     start = _timer()
+    if stage.endswith("_parse"):
+        _show_refresh_stage(f"正在解析 Excel（{stage.removesuffix('_parse')}）…")
     logger.info("%s_started timeout_seconds=%s", stage, timeout_seconds)
     try:
         if hasattr(signal, "SIGALRM") and threading.current_thread() is threading.main_thread():
@@ -646,6 +656,7 @@ def get_drive_config(secrets: Any | None = None) -> DriveConfig:
 
 
 def get_drive_service(config: DriveConfig):
+    _show_refresh_stage("正在连接 Google Drive…")
     try:
         from google.auth.exceptions import RefreshError
         from google.auth.transport.requests import AuthorizedSession
@@ -776,6 +787,9 @@ def _candidate_modified_time(candidate: DriveFileCandidate) -> pd.Timestamp:
 
 
 def _list_drive_children(service, folder_id: str, mime_type: str | None = None) -> list[dict[str, Any]]:
+    _show_refresh_stage("正在获取 Google Drive 文件列表…")
+    list_start = _timer()
+    logger.info("drive_children_list_started")
     query_parts = [f"'{_escape_drive_query_value(folder_id)}' in parents", "trashed = false"]
     if mime_type:
         query_parts.append(f"mimeType = '{_escape_drive_query_value(mime_type)}'")
@@ -808,6 +822,7 @@ def _list_drive_children(service, folder_id: str, mime_type: str | None = None) 
     except Exception as exc:
         logger.exception("Google Drive child listing failed")
         raise DriveUserError("Google Drive 文件夹内容读取失败，请检查文件夹权限。") from exc
+    logger.info("drive_children_list_completed elapsed_seconds=%.3f items=%s pages=%s", _elapsed_seconds(list_start), len(files), page_count)
     return files
 
 
@@ -1374,7 +1389,9 @@ def _dedupe_sales_rows(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
 
     key_cols = subset
     same_file_duplicate_rows = work.duplicated(subset=key_cols + [source_col], keep=False)
-    cross_file_group_sizes = work.groupby(key_cols, dropna=False)[source_col].transform(lambda values: values.astype("string").nunique(dropna=False))
+    cross_file_group_sizes = work[source_col].astype("string").groupby(
+        [work[column] for column in key_cols], dropna=False
+    ).transform("nunique", dropna=False)
     cross_file_duplicate_rows = cross_file_group_sizes.gt(1)
     ambiguous_duplicates_preserved = 0
     ambiguous_key_cols = [
@@ -1383,9 +1400,9 @@ def _dedupe_sales_rows(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
         if column not in {"Sales Amount"} and column in work.columns
     ]
     if "Sales Amount" in work.columns and ambiguous_key_cols:
-        weak_source_counts = work.groupby(ambiguous_key_cols, dropna=False)[source_col].transform(
-            lambda values: values.astype("string").nunique(dropna=False)
-        )
+        weak_source_counts = work[source_col].astype("string").groupby(
+            [work[column] for column in ambiguous_key_cols], dropna=False
+        ).transform("nunique", dropna=False)
         weak_amount_counts = work.groupby(ambiguous_key_cols, dropna=False)["Sales Amount"].transform("nunique")
         ambiguous_duplicates_preserved = int((weak_source_counts.gt(1) & weak_amount_counts.gt(1)).sum())
 
@@ -1520,6 +1537,7 @@ def get_drive_file_metadata(service, file_id: str) -> DriveFileMetadata:
 
 
 def download_drive_file(service, file_id: str) -> BytesIO:
+    _show_refresh_stage("正在下载 Google Drive 文件…")
     try:
         output = BytesIO(service.download_file(file_id))
     except Exception as exc:
@@ -1809,15 +1827,20 @@ def _load_sales_file(service, config: DriveConfig, force: bool) -> DriveLoadItem
             logger.exception("Google Drive sales parse failed file_name=%s", metadata.name)
             continue
         _raise_if_stage_timeout(stage_start, "sales_load", SALES_STAGE_TIMEOUT_SECONDS)
+        # The merged import only uses raw column names for metadata.
+        result.raw = result.raw.iloc[:0].copy()
         imported_results.append((candidate, result))
 
     if imported_results:
+        _show_refresh_stage("正在合并销售快照…")
+        merge_start = _timer()
+        logger.info("sales_merge_started files=%s", len(imported_results))
         raw_frames = [result.raw for _, result in imported_results if result.raw is not None]
         clean_frames = []
         for source_rank, (candidate, result) in enumerate(imported_results):
             if result.clean is None or result.clean.empty:
                 continue
-            clean_frame = result.clean.copy()
+            clean_frame = result.clean.copy(deep=False)
             clean_frame["Source File"] = candidate.metadata.name
             clean_frame["Source Snapshot Rank"] = source_rank
             clean_frame["Source Modified Time"] = candidate.metadata.modified_time
@@ -1829,10 +1852,18 @@ def _load_sales_file(service, config: DriveConfig, force: bool) -> DriveLoadItem
             clean_frames.append(clean_frame)
         combined_raw = pd.concat(raw_frames, ignore_index=True, sort=False) if raw_frames else pd.DataFrame()
         combined_clean = pd.concat(clean_frames, ignore_index=True, sort=False) if clean_frames else pd.DataFrame()
+        clean_frames.clear()
+        logger.info("sales_merge_completed elapsed_seconds=%.3f rows=%s", _elapsed_seconds(merge_start), len(combined_clean))
         input_rows = int(len(combined_clean))
+        _show_refresh_stage("正在清洗销售数据并进行跨快照去重…")
+        clean_start = _timer()
+        logger.info("sales_cleanup_started rows=%s", input_rows)
         deduped_clean, dedupe_stats = _dedupe_sales_rows(combined_clean)
+        del combined_clean
         earliest_date, latest_date = _sales_date_range(deduped_clean)
         new_records = _count_new_sales_rows(previous_clean, deduped_clean)
+        logger.info("sales_cleanup_completed elapsed_seconds=%.3f rows=%s", _elapsed_seconds(clean_start), len(deduped_clean))
+        _raise_if_stage_timeout(stage_start, "sales_load", SALES_STAGE_TIMEOUT_SECONDS)
         loaded_files = [candidate.metadata.name for candidate, _ in imported_results]
         merge_stats = {
             "file_count": len(imported_results),
@@ -1880,6 +1911,7 @@ def _load_sales_file(service, config: DriveConfig, force: bool) -> DriveLoadItem
         st.session_state["sales_drive_file_id"] = manifest_signature
         st.session_state["sales_drive_modified_time"] = max((candidate.metadata.modified_time or "" for candidate in candidates), default="")
         _set_drive_sales_merge_success(result, candidates, manifest_signature, merge_stats)
+        _show_refresh_stage("正在建立销售数据缓存…")
         _write_sales_cache(None, result, manifest, manifest_signature, merge_stats)
         if failures:
             st.session_state["drive_sales_status"] = "部分文件失败"
@@ -1968,6 +2000,7 @@ def _load_target_file(service, config: DriveConfig, force: bool) -> DriveLoadIte
         try:
             candidate_start = _timer()
             logger.info("targets_load_started file_name=%s", metadata.name)
+            logger.info("targets_download_started file_name=%s", metadata.name)
             content = download_drive_file(service, metadata.file_id).getvalue()
             logger.info("targets_download_completed file_name=%s elapsed_seconds=%.3f bytes=%s", metadata.name, _elapsed_seconds(candidate_start), len(content))
             parse_start = _timer()
@@ -1991,6 +2024,7 @@ def _load_target_file(service, config: DriveConfig, force: bool) -> DriveLoadIte
             failures.append(f"{metadata.name}: 解析失败")
             logger.exception("Google Drive target parse failed file_name=%s", metadata.name)
             continue
+        _show_refresh_stage("正在建立目标数据缓存…")
         if not _write_target_cache(metadata, parsed):
             raise DriveUserError("目标缓存写入失败，当前继续使用上一次成功目标数据。")
         store_target_workbook_in_session(parsed, metadata.name, DRIVE_SOURCE_LABEL, "drive", metadata.modified_time, metadata.file_id)
@@ -2302,7 +2336,10 @@ def load_drive_credit_snapshot(force: bool = False) -> tuple[CreditSnapshotRegis
     finally:
         close_google_service(service)
 
-    snapshot = merge_credit_snapshots(loaded_snapshots)
+    _show_refresh_stage("正在合并 Credit Notes 快照…")
+    with stage_timer("credit_merge") as done:
+        snapshot = merge_credit_snapshots(loaded_snapshots)
+        done(rows=len(snapshot.data) if snapshot is not None else 0)
     manifest = _credit_manifest(registry)
     manifest_signature = _credit_manifest_signature(manifest)
     if snapshot is None:
@@ -2315,6 +2352,7 @@ def load_drive_credit_snapshot(force: bool = False) -> tuple[CreditSnapshotRegis
         _perf_log("load_drive_credit_snapshot", start, 0, "drive-failed")
         return registry, None
 
+    _show_refresh_stage("正在建立 Credit Notes 缓存…")
     _write_credit_snapshot_cache(registry, snapshot, manifest, manifest_signature)
     _set_session_credit_snapshot(registry, snapshot, "loaded", "Credit Notes 已从 Google Drive 加载。")
     dates = pd.to_datetime(snapshot.data.get("Credit Date"), errors="coerce").dropna()
@@ -2420,6 +2458,16 @@ def refresh_credit_notes_transaction() -> tuple[CreditSnapshot | None, str]:
     return snapshot, f"Credit Notes 已刷新：{snapshot.file_name}"
 
 
+def _refresh_with_progress(operation):
+    placeholder = _get_streamlit().empty()
+    token = _refresh_progress.set(placeholder.info)
+    try:
+        return operation()
+    finally:
+        _refresh_progress.reset(token)
+        placeholder.empty()
+
+
 def refresh_drive_data_transaction() -> tuple[DriveLoadStatus | None, str]:
     refresh_start = _timer()
     logger.info("refresh_transaction_started")
@@ -2457,8 +2505,12 @@ def refresh_drive_data_transaction() -> tuple[DriveLoadStatus | None, str]:
     logger.info("drive_file_discovery_started")
     logger.info("sales_load_started")
     business_stage_start = _timer()
-    refreshed = load_drive_business_files(force=True)
-    _raise_if_stage_timeout(business_stage_start, "business_files_load", SALES_STAGE_TIMEOUT_SECONDS + TARGET_STAGE_TIMEOUT_SECONDS)
+    try:
+        refreshed = load_drive_business_files(force=True)
+        _raise_if_stage_timeout(business_stage_start, "business_files_load", SALES_STAGE_TIMEOUT_SECONDS + TARGET_STAGE_TIMEOUT_SECONDS)
+    except Exception:
+        _restore_refresh_state(previous_state)
+        raise
     logger.info("drive_file_discovery_completed elapsed_seconds=%.3f", _elapsed_seconds(refresh_start))
     clean = _get_streamlit().session_state.get("clean_data")
     logger.info(
@@ -2550,13 +2602,16 @@ def render_drive_data_load_prompt(
 
     st.session_state["drive_refresh_in_progress"] = True
     st.session_state["drive_refresh_started_at"] = time.time()
-    st.session_state["drive_refresh_message"] = "正在连接 Google Drive..."
+    st.session_state.pop("drive_refresh_message", None)
     try:
         with st.spinner("正在加载 Google Drive 数据，通常需要约 1 分钟。请保持页面打开，不要连续点击。"):
-            _refreshed, refresh_message = refresh_drive_data_transaction()
+            _refreshed, refresh_message = _refresh_with_progress(refresh_drive_data_transaction)
         st.session_state["drive_refresh_message"] = refresh_message or "Google Drive 数据加载完成。"
-        st.success(st.session_state["drive_refresh_message"])
-        st.rerun()
+        if _refreshed is not None and _successful_item_status(_refreshed.sales) and st.session_state.get("clean_data") is not None:
+            st.success(st.session_state["drive_refresh_message"])
+            st.rerun()
+        else:
+            st.error(st.session_state["drive_refresh_message"])
     except Exception as exc:
         logger.exception("Main Drive data load prompt failed")
         st.session_state["drive_refresh_message"] = f"Google Drive 数据加载失败：{exc.__class__.__name__}"
@@ -2707,7 +2762,7 @@ def render_data_source_sidebar(show_uploaders: bool = False):
             with st.expander("数据同步", expanded=False):
                 if st.button("刷新 Google Drive 数据", use_container_width=True):
                     with st.spinner("正在重新加载 Google Drive 数据..."):
-                        _refreshed, message = refresh_drive_data_transaction()
+                        _refreshed, message = _refresh_with_progress(refresh_drive_data_transaction)
                     if message:
                         st.session_state["drive_refresh_message"] = message
                     st.rerun()
@@ -2716,7 +2771,7 @@ def render_data_source_sidebar(show_uploaders: bool = False):
 
                 if st.button("Refresh Credit Notes", use_container_width=True):
                     with st.spinner("正在重新加载 Credit Notes..."):
-                        _snapshot, message = refresh_credit_notes_transaction()
+                        _snapshot, message = _refresh_with_progress(refresh_credit_notes_transaction)
                     if message:
                         st.session_state["drive_credit_refresh_message"] = message
                     st.rerun()
