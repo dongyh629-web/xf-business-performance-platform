@@ -500,9 +500,19 @@ def _window_sales(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp, key:
     return df.loc[mask].groupby(key, dropna=False)["Sales Amount"].sum()
 
 
-def customer_purchase_changes(history: pd.DataFrame, anchor: pd.Timestamp, customer_code: str):
+def _purchase_windows(anchor: pd.Timestamp, comparison: str = "yoy"):
+    start, end, prior_start, prior_end = _comparison_windows(anchor, 4)
+    if comparison == "yoy":
+        offset = pd.Timedelta(weeks=52)
+        return start, end, start - offset, end - offset
+    if comparison == "mom":
+        return start, end, prior_start, prior_end
+    raise ValueError(f"Unsupported purchase comparison: {comparison}")
+
+
+def customer_purchase_changes(history: pd.DataFrame, anchor: pd.Timestamp, customer_code: str, comparison: str = "yoy"):
     """Compare one customer's SKU sales using the health card's four-week windows."""
-    bounds = _comparison_windows(anchor, 4)
+    bounds = _purchase_windows(anchor, comparison)
     recent_start, recent_end, previous_start, previous_end = bounds
     codes = history["Customer Code"].astype("string").str.strip()
     rows = _valid_customer_data(history.loc[codes.eq(customer_code.strip())])
@@ -556,29 +566,39 @@ def _window_orders(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> 
     return df.loc[mask].groupby("Customer Code", dropna=False)["Order No."].nunique()
 
 
-def value_decline_customers(history_df: pd.DataFrame, anchor: pd.Timestamp, profile: pd.DataFrame | None = None) -> pd.DataFrame:
-    valid = _valid_customer_data(history_df)
+def purchase_amount_comparisons(history: pd.DataFrame, anchor: pd.Timestamp) -> pd.DataFrame:
+    columns = ["Customer Code", "Performance Date", "Sales Amount", "Order No."]
+    valid = _valid_customer_data(history.reindex(columns=columns))
     if valid.empty:
         return pd.DataFrame()
-    recent_start, recent_end, previous_start, previous_end = _comparison_windows(anchor, 4)
+    start, end, ly_start, ly_end = _purchase_windows(anchor)
+    _, _, prior_start, prior_end = _purchase_windows(anchor, "mom")
+    table = pd.concat([
+        _window_sales(valid, start, end).rename("最近4周销售额"),
+        _window_sales(valid, ly_start, ly_end).rename("去年同期销售额"),
+        _window_sales(valid, prior_start, prior_end).rename("前4周销售额"),
+    ], axis=1).fillna(0.0).reset_index()
+    for label, baseline in [("同比变化率", "去年同期销售额"), ("环比变化率", "前4周销售额")]:
+        base = table[baseline]
+        table[label] = (table["最近4周销售额"] - base).div(base.where(base.gt(0)))
+    return table
 
-    recent = _window_sales(valid, recent_start, recent_end).rename("最近4周销售额")
-    previous = _window_sales(valid, previous_start, previous_end).rename("前4周销售额")
-    table = pd.concat([recent, previous], axis=1).fillna(0.0).reset_index()
-    table["绝对下降金额"] = table["前4周销售额"] - table["最近4周销售额"]
-    table["下降比例"] = pd.NA
-    base = pd.to_numeric(table["前4周销售额"], errors="coerce")
-    valid_base = base.gt(0)
-    table.loc[valid_base, "下降比例"] = table.loc[valid_base, "绝对下降金额"] / base.loc[valid_base]
+
+def value_decline_customers(history_df: pd.DataFrame, anchor: pd.Timestamp, profile: pd.DataFrame | None = None) -> pd.DataFrame:
+    table = purchase_amount_comparisons(history_df, anchor)
+    if table.empty:
+        return table
+    table["绝对下降金额"] = table["去年同期销售额"] - table["最近4周销售额"]
+    table["下降比例"] = -table["同比变化率"]
     table = table[
-        table["前4周销售额"].gt(0)
+        table["去年同期销售额"].gt(0)
         & table["绝对下降金额"].ge(CUSTOMER_VALUE_DECLINE_MIN_AMOUNT)
         & table["下降比例"].ge(CUSTOMER_VALUE_DECLINE_THRESHOLD)
     ].copy()
     if table.empty:
         return pd.DataFrame()
     if profile is None:
-        profile, _ = _customer_profile(valid, anchor)
+        profile, _ = _customer_profile(history_df, anchor)
     table = table.merge(profile[["Customer Code", "Customer Name", "Customer Type", "ABC Class", "最近下单日期", "历史累计销售额"]], on="Customer Code", how="left")
     table["风险类型"] = "采购金额下降"
     return table[
@@ -588,6 +608,7 @@ def value_decline_customers(history_df: pd.DataFrame, anchor: pd.Timestamp, prof
             "Customer Type",
             "ABC Class",
             "最近4周销售额",
+            "去年同期销售额",
             "前4周销售额",
             "绝对下降金额",
             "下降比例",
@@ -826,7 +847,7 @@ def merge_risk_customers(
     risk_types = pd.concat(risk_frames, ignore_index=True).groupby("Customer Code", dropna=False)["风险类型"].agg(lambda values: "；".join(sorted(set(values)))).reset_index()
     result = risk_types.merge(profile, on="Customer Code", how="left")
 
-    value_cols = ["Customer Code", "最近4周销售额", "前4周销售额", "绝对下降金额", "下降比例"]
+    value_cols = ["Customer Code", "最近4周销售额", "去年同期销售额", "前4周销售额", "绝对下降金额", "下降比例"]
     if not value_decline.empty:
         result = result.merge(value_decline[value_cols], on="Customer Code", how="left")
     else:
@@ -908,6 +929,7 @@ def merge_risk_customers(
             "Historical Order Count",
             "Recent 6 Months Order Count",
             "最近4周销售额",
+            "去年同期销售额",
             "前4周销售额",
             "绝对下降金额",
             "金额变化率",

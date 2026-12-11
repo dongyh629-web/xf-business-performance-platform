@@ -14,6 +14,7 @@ from app.customer_health import (
     customer_purchase_changes,
     get_customer_status_style,
     purchase_group_changes,
+    purchase_amount_comparisons,
 )
 from app.data import apply_date_basis
 from app.google_drive import ensure_drive_data_loaded, render_drive_data_load_prompt, render_data_source_sidebar
@@ -55,8 +56,11 @@ def _render_purchase_groups(table):
 
 
 def _render_purchase_changes(history, anchor, customer_code):
-    (start, end, prior_start, prior_end), table = customer_purchase_changes(history, anchor, customer_code)
-    st.caption(f"对比期 {prior_start.date()} 至 {prior_end.date()} ｜ 最近4周 {start.date()} 至 {end.date()}")
+    comparison = st.radio("对比方式", ["去年同期", "前4周"], horizontal=True, key=f"health_purchase_basis_{customer_code}")
+    (start, end, prior_start, prior_end), table = customer_purchase_changes(
+        history, anchor, customer_code, "yoy" if comparison == "去年同期" else "mom"
+    )
+    st.caption(f"{comparison} {prior_start.date()} 至 {prior_end.date()} ｜ 最近4周 {start.date()} 至 {end.date()}")
     if table.empty:
         st.info("两个期间均无销售记录。")
         return
@@ -66,7 +70,7 @@ def _render_purchase_changes(history, anchor, customer_code):
     growth = delta[delta.gt(0)].sum()
     for col, label, value in zip(st.columns(3), ["对比期销售额", "最近4周销售额", "销售额净变化"], [prior, recent, recent - prior]):
         col.metric(label, f"£{value:,.2f}")
-    for col, label, value in zip(st.columns(3), ["较前4周变化率", "下降产品贡献金额合计", "增长产品贡献金额合计"],
+    for col, label, value in zip(st.columns(3), [f"较{comparison}变化率", "下降产品贡献金额合计", "增长产品贡献金额合计"],
                                  [_format_percent((recent - prior) / prior if prior > 0 else None), f"£{decline:,.2f}", f"£{growth:,.2f}"]):
         col.metric(label, value)
     if table["采购状态"].eq("缺少产品编码").any():
@@ -161,7 +165,7 @@ def _display_risk_table(df: pd.DataFrame) -> pd.DataFrame:
     for column in ["最近下单日期", "Expected Next Order Date"]:
         if column in display.columns:
             display[column] = display[column].map(_format_date)
-    for column in ["最近4周销售额", "前4周销售额", "绝对下降金额", "历史累计销售额", "最近一次订单金额", "历史平均订单金额"]:
+    for column in ["最近4周销售额", "去年同期销售额", "前4周销售额", "绝对下降金额", "历史累计销售额", "最近一次订单金额", "历史平均订单金额"]:
         if column in display.columns:
             display[column] = display[column].map(_format_money)
     for column in ["Typical Order Interval Days"]:
@@ -226,7 +230,7 @@ def _impact_text(row: pd.Series) -> str:
     if pd.notna(row.get("Interval Ratio")):
         return f"偏离正常节奏 {_format_ratio(row.get('Interval Ratio'))}"
     if pd.notna(row.get("金额变化率")):
-        return f"最近4周采购下降 {abs(float(row['金额变化率'])):.1%}"
+        return f"最近4周采购同比下降 {abs(float(row['金额变化率'])):.1%}"
     if pd.notna(row.get("频次变化率")):
         return f"最近8周下单频次下降 {abs(float(row['频次变化率'])):.1%}"
     return str(row.get("主要风险原因", ""))
@@ -249,7 +253,7 @@ def _actionable_reason(row: pd.Series) -> str:
     if pd.notna(typical) and pd.notna(days_since) and float(days_since) > float(typical):
         return f"原本约每 {float(typical):.0f} 天采购，当前已 {float(days_since):.0f} 天未下单"
     if pd.notna(value_decline):
-        return f"最近4周金额下降 {abs(float(value_decline)):.1%}"
+        return f"最近4周金额同比下降 {abs(float(value_decline)):.1%}"
     if pd.notna(frequency_decline):
         return f"最近8周订单频次下降 {abs(float(frequency_decline)):.1%}"
     if pd.notna(days_overdue) and float(days_overdue) > 0:
@@ -332,6 +336,11 @@ st.caption("Customers to Follow Up")
 if result.follow_up.empty:
     st.info("当前筛选范围内暂无近期异常且仍适合今天跟进的客户。长期未下单客户已归入“长期沉睡或可能流失”。")
 else:
+    follow_up_codes = result.follow_up["Customer Code"]
+    follow_up_history = history.loc[history["Customer Code"].astype("string").str.strip().isin(follow_up_codes),
+                                    ["Customer Code", "Performance Date", "Sales Amount", "Order No."]]
+    comparisons = purchase_amount_comparisons(follow_up_history, result.active_metrics.anchor_date)
+    comparisons_by_code = comparisons.set_index("Customer Code").to_dict("index") if not comparisons.empty else {}
     for _, row in result.follow_up.iterrows():
         with st.container(border=True):
             cols = st.columns([1.0, 2.0, 1.3, 1.2, 1.2, 1.2])
@@ -346,8 +355,11 @@ else:
             cols[4].markdown(_days_overdue_text(row))
             cols[5].caption("偏离倍数")
             cols[5].markdown(_format_ratio(row.get("Interval Ratio")))
-            if pd.notna(row.get("金额变化率")):
-                st.caption(f"最近4周金额下降：{abs(float(row['金额变化率'])):.1%}")
+            rates = comparisons_by_code.get(row["Customer Code"], {})
+            yoy = rates.get("同比变化率")
+            mom = rates.get("环比变化率")
+            st.caption(f"最近4周同比变化：{'无同比基准' if pd.isna(yoy) else f'{yoy:+.1%}'}")
+            st.caption(f"最近4周环比变化：{'无环比基准' if pd.isna(mom) else f'{mom:+.1%}'}（辅助参考）")
             st.caption(
                 f"主要原因：{_actionable_reason(row)} | "
                 f"最近下单：{_format_date(row.get('最近下单日期'))} | "
