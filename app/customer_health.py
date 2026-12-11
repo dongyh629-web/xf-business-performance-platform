@@ -531,6 +531,26 @@ def customer_purchase_changes(history: pd.DataFrame, anchor: pd.Timestamp, custo
     return bounds, table.reset_index().assign(SKU=lambda data: data["SKU"].fillna("未归属"))
 
 
+def purchase_group_changes(table: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """Roll up the existing SKU detail using its latest known series labels."""
+    from app.product_groups import canonical_product_group
+
+    detail = table.copy()
+    detail["产品系列"] = detail["产品系列"].map(canonical_product_group).fillna("未分类").replace("", "未分类")
+    detail = detail.sort_values("销售额净变化", kind="stable")
+    grouped = detail.groupby("产品系列", sort=False)
+    amounts = ["对比期销售额", "最近4周销售额", "销售额净变化"]
+    overview = grouped[amounts].sum().sort_values("销售额净变化", kind="stable")
+    base = overview["对比期销售额"]
+    change = overview["销售额净变化"]
+    overview["变化率"] = change.div(base.where(base.gt(0)))
+    overview["贡献占比"] = pd.NA
+    for mask in (change.lt(0), change.gt(0)):
+        if mask.any():
+            overview.loc[mask, "贡献占比"] = change.loc[mask] / change.loc[mask].sum()
+    return overview.reset_index(), dict(iter(grouped))
+
+
 def _window_orders(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> pd.Series:
     mask = df["Performance Date"].between(start, end, inclusive="both")
     return df.loc[mask].groupby("Customer Code", dropna=False)["Order No."].nunique()

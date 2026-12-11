@@ -13,6 +13,7 @@ from app.customer_health import (
     build_customer_health,
     customer_purchase_changes,
     get_customer_status_style,
+    purchase_group_changes,
 )
 from app.data import apply_date_basis
 from app.google_drive import ensure_drive_data_loaded, render_drive_data_load_prompt, render_data_source_sidebar
@@ -27,6 +28,30 @@ def _format_date(value) -> str:
     if pd.isna(value):
         return ""
     return pd.Timestamp(value).strftime("%Y-%m-%d")
+
+
+def _render_purchase_groups(table):
+    overview, details = purchase_group_changes(table)
+    st.markdown("**产品系列采购变化分析**")
+    st.caption("下降与增长贡献分别按同方向系列的净变化总额计算。")
+
+    def display(rows):
+        view = rows.rename(columns={"销售额净变化": "销售额变化"})
+        style = view.style.format(
+            {"对比期销售额": "£{:,.2f}", "最近4周销售额": "£{:,.2f}", "销售额变化": "£{:,.2f}",
+             **{column: "{:.1%}" for column in ("变化率", "贡献占比") if column in view}},
+            na_rep="—",
+        ).map(
+            lambda value: "color: #b91c1c" if value < 0 else "color: #166534" if value > 0 else "",
+            subset=["销售额变化"],
+        )
+        st.dataframe(style, hide_index=True, use_container_width=True)
+
+    display(overview)
+    columns = ["SKU", "产品名称", "对比期销售额", "最近4周销售额", "销售额净变化", "变化率", "采购状态"]
+    for group in overview["产品系列"]:
+        with st.expander(group, expanded=False):
+            display(details[group][columns])
 
 
 def _render_purchase_changes(history, anchor, customer_code):
@@ -46,6 +71,7 @@ def _render_purchase_changes(history, anchor, customer_code):
         col.metric(label, value)
     if table["采购状态"].eq("缺少产品编码").any():
         st.warning("缺产品编码的销售额计入「未归属」，无法确认具体 SKU。")
+    _render_purchase_groups(table)
     show_all = st.checkbox("查看全部产品", key=f"health_purchase_all_{customer_code}")
     for label, mask, direction, total in [("下降", delta.lt(0), -1, decline), ("增长", delta.gt(0), 1, growth)]:
         st.markdown(f"**采购{label}产品**")

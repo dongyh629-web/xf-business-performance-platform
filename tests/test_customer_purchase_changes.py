@@ -2,10 +2,27 @@ import unittest
 
 import pandas as pd
 
-from app.customer_health import customer_purchase_changes, value_decline_customers
+from app.customer_health import customer_purchase_changes, purchase_group_changes, value_decline_customers
 
 
 class CustomerPurchaseChangesTests(unittest.TestCase):
+    def test_series_rollup_reconciles_and_keeps_both_directions_in_drilldown(self):
+        skus = pd.DataFrame([
+            ("A", "Shrimp Paste(虾滑)", 150, 50, -100),
+            ("B", "8.0虾滑Shrimp Paste", 20, 40, 20),
+            ("C", None, 40, 20, -20),
+            ("D", "Other", 10, 40, 30),
+        ], columns=["SKU", "产品系列", "对比期销售额", "最近4周销售额", "销售额净变化"])
+        overview, details = purchase_group_changes(skus)
+        self.assertEqual([-80, -20, 30], overview["销售额净变化"].tolist())
+        self.assertEqual([0.8, 0.2, 1.0], overview["贡献占比"].tolist())
+        self.assertEqual(["A", "B"], details["8.0虾滑Shrimp Paste"]["SKU"].tolist())
+        for column in ["对比期销售额", "最近4周销售额", "销售额净变化"]:
+            self.assertEqual(skus[column].sum(), overview[column].sum())
+            for group, rows in details.items():
+                self.assertEqual(rows[column].sum(), overview.set_index("产品系列").loc[group, column])
+        self.assertIsNone(skus.loc[2, "产品系列"])
+
     def test_reconciles_using_codes_and_complete_weeks(self):
         data = pd.DataFrame([
             ("2026-11-02", "C1", "A", "Old name", 1000),
