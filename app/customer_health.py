@@ -495,9 +495,40 @@ def dormant_or_lost_customers(history_df: pd.DataFrame, anchor: pd.Timestamp, pr
     ].reset_index(drop=True)
 
 
-def _window_sales(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> pd.Series:
+def _window_sales(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp, key: str = "Customer Code") -> pd.Series:
     mask = df["Performance Date"].between(start, end, inclusive="both")
-    return df.loc[mask].groupby("Customer Code", dropna=False)["Sales Amount"].sum()
+    return df.loc[mask].groupby(key, dropna=False)["Sales Amount"].sum()
+
+
+def customer_purchase_changes(history: pd.DataFrame, anchor: pd.Timestamp, customer_code: str):
+    """Compare one customer's SKU sales using the health card's four-week windows."""
+    bounds = _comparison_windows(anchor, 4)
+    recent_start, recent_end, previous_start, previous_end = bounds
+    codes = history["Customer Code"].astype("string").str.strip()
+    rows = _valid_customer_data(history.loc[codes.eq(customer_code.strip())])
+    if rows.empty:
+        return bounds, pd.DataFrame()
+    rows = rows.loc[rows["Performance Date"].between(previous_start, recent_end)].copy()
+    if rows.empty:
+        return bounds, pd.DataFrame()
+    sku = rows.get("Product Code", pd.Series(pd.NA, index=rows.index, dtype="string"))
+    rows["SKU"] = sku.astype("string").str.strip().replace("", pd.NA)
+    previous = _window_sales(rows, previous_start, previous_end, "SKU")
+    recent = _window_sales(rows, recent_start, recent_end, "SKU")
+    table = pd.concat([previous.rename("对比期销售额"), recent.rename("最近4周销售额")], axis=1)
+    labels = rows.sort_values("Performance Date", kind="stable").groupby("SKU")
+    for column, title in [("Product Name", "产品名称"), ("Product Group", "产品系列")]:
+        table[title] = labels[column].last() if column in rows else pd.NA
+    table["采购状态"] = "两期均有记录"
+    table.loc[table["最近4周销售额"].isna(), "采购状态"] = "本期未采购"
+    table.loc[table["对比期销售额"].isna(), "采购状态"] = "本期新增采购"
+    table.loc[table.index.isna(), "采购状态"] = "缺少产品编码"
+    for column in ["对比期销售额", "最近4周销售额"]:
+        table[column] = table[column].fillna(0.0)
+    base = table["对比期销售额"]
+    table["销售额净变化"] = table["最近4周销售额"] - base
+    table["变化率"] = table["销售额净变化"].div(base.where(base.gt(0)))
+    return bounds, table.reset_index().assign(SKU=lambda data: data["SKU"].fillna("未归属"))
 
 
 def _window_orders(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> pd.Series:

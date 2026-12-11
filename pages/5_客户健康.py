@@ -11,6 +11,7 @@ from app.customer_health import (
     PRIORITY_ORDER,
     analysis_cutoff,
     build_customer_health,
+    customer_purchase_changes,
     get_customer_status_style,
 )
 from app.data import apply_date_basis
@@ -26,6 +27,43 @@ def _format_date(value) -> str:
     if pd.isna(value):
         return ""
     return pd.Timestamp(value).strftime("%Y-%m-%d")
+
+
+def _render_purchase_changes(history, anchor, customer_code):
+    (start, end, prior_start, prior_end), table = customer_purchase_changes(history, anchor, customer_code)
+    st.caption(f"对比期 {prior_start.date()} 至 {prior_end.date()} ｜ 最近4周 {start.date()} 至 {end.date()}")
+    if table.empty:
+        st.info("两个期间均无销售记录。")
+        return
+    prior, recent = table[["对比期销售额", "最近4周销售额"]].sum()
+    delta = table["销售额净变化"]
+    decline = -delta[delta.lt(0)].sum()
+    growth = delta[delta.gt(0)].sum()
+    for col, label, value in zip(st.columns(3), ["对比期销售额", "最近4周销售额", "销售额净变化"], [prior, recent, recent - prior]):
+        col.metric(label, f"£{value:,.2f}")
+    for col, label, value in zip(st.columns(3), ["较前4周变化率", "下降产品贡献金额合计", "增长产品贡献金额合计"],
+                                 [_format_percent((recent - prior) / prior if prior > 0 else None), f"£{decline:,.2f}", f"£{growth:,.2f}"]):
+        col.metric(label, value)
+    if table["采购状态"].eq("缺少产品编码").any():
+        st.warning("缺产品编码的销售额计入「未归属」，无法确认具体 SKU。")
+    show_all = st.checkbox("查看全部产品", key=f"health_purchase_all_{customer_code}")
+    for label, mask, direction, total in [("下降", delta.lt(0), -1, decline), ("增长", delta.gt(0), 1, growth)]:
+        st.markdown(f"**采购{label}产品**")
+        if not mask.any():
+            st.caption(f"当前没有销售额{label}的产品。")
+            continue
+        amount = f"销售额{'减少' if direction < 0 else '增长'}金额"
+        share = f"{label}贡献占比"
+        display = table.loc[mask].copy()
+        display[amount] = display["销售额净变化"] * direction
+        display[share] = display[amount] / total
+        display = display.sort_values(amount, ascending=False)
+        for column in ["对比期销售额", "最近4周销售额", amount]:
+            display[column] = display[column].map(lambda value: f"£{value:,.2f}")
+        for column in ["变化率", share]:
+            display[column] = display[column].map(lambda value: "—" if pd.isna(value) else f"{value:.1%}")
+        columns = ["SKU", "产品名称", "产品系列", "对比期销售额", "最近4周销售额", amount, "变化率", share, "采购状态"]
+        st.dataframe(display[columns] if show_all else display[columns].head(10), hide_index=True, use_container_width=True)
 
 
 def _format_money(value) -> str:
@@ -292,6 +330,9 @@ else:
                 f"风险类型：{row.get('风险类型', '')} | "
                 f"历史销售额：{_format_money(row.get('历史累计销售额'))}"
             )
+            customer_code = str(row["Customer Code"])
+            if st.toggle("查看采购变化明细", key=f"health_purchase_{customer_code}"):
+                _render_purchase_changes(history, result.active_metrics.anchor_date, customer_code)
 
 section_header("客户健康 KPI", "按核心经营状态、风险诊断分层展示。")
 active = result.active_metrics
