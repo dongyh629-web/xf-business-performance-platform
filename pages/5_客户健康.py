@@ -6,16 +6,7 @@ import streamlit as st
 from app.auth import require_login
 from app import config as app_config
 from app.credit_context import scoped_customer_credits
-from app.customer_health import (
-    NEW_CUSTOMER_START_DATE,
-    PRIORITY_ORDER,
-    analysis_cutoff,
-    build_customer_health,
-    customer_purchase_changes,
-    get_customer_status_style,
-    purchase_group_changes,
-    purchase_amount_comparisons,
-)
+from app import customer_health as health
 from app.data import apply_date_basis
 from app.google_drive import ensure_drive_data_loaded, render_drive_data_load_prompt, render_data_source_sidebar
 from app.ui import inject_global_styles, kpi_grid, money, percent, section_header, show_code_warning, show_context_summary, show_filters
@@ -32,7 +23,7 @@ def _format_date(value) -> str:
 
 
 def _render_purchase_groups(table):
-    overview, details = purchase_group_changes(table)
+    overview, details = health.purchase_group_changes(table)
     st.markdown("**产品系列采购变化分析**")
     st.caption("下降与增长贡献分别按同方向系列的净变化总额计算。")
 
@@ -57,7 +48,7 @@ def _render_purchase_groups(table):
 
 def _render_purchase_changes(history, anchor, customer_code):
     comparison = st.radio("对比方式", ["去年同期", "前4周"], horizontal=True, key=f"health_purchase_basis_{customer_code}")
-    (start, end, prior_start, prior_end), table = customer_purchase_changes(
+    (start, end, prior_start, prior_end), table = health.customer_purchase_changes(
         history, anchor, customer_code, "yoy" if comparison == "去年同期" else "mom"
     )
     st.caption(f"{comparison} {prior_start.date()} 至 {prior_end.date()} ｜ 最近4周 {start.date()} 至 {end.date()}")
@@ -213,7 +204,7 @@ def _style_status_columns(df: pd.DataFrame):
     ]
     if not status_columns:
         return df
-    return df.style.map(get_customer_status_style, subset=status_columns)
+    return df.style.map(health.get_customer_status_style, subset=status_columns)
 
 
 def _display_new_table(df: pd.DataFrame) -> pd.DataFrame:
@@ -302,7 +293,7 @@ filtered = show_filters(df, "customer_health")
 show_code_warning(filtered)
 show_context_summary(filtered)
 
-anchor = analysis_cutoff(filtered)
+anchor = health.analysis_cutoff(filtered)
 if anchor is None:
     st.info("当前筛选范围内没有带 Customer Code 和有效 Performance Date 的销售数据。")
     st.stop()
@@ -310,7 +301,7 @@ if anchor is None:
 history = _history_scope(df, filtered)
 history_dates = pd.to_datetime(history["Performance Date"], errors="coerce").dt.normalize()
 history = history[history_dates.le(anchor)].copy()
-result = build_customer_health(history, history)
+result = health.build_customer_health(history, history)
 customer_credit_table = scoped_customer_credits(filtered)
 high_credit_risk = (
     customer_credit_table[
@@ -339,7 +330,7 @@ else:
     follow_up_codes = result.follow_up["Customer Code"]
     follow_up_history = history.loc[history["Customer Code"].astype("string").str.strip().isin(follow_up_codes),
                                     ["Customer Code", "Performance Date", "Sales Amount", "Order No."]]
-    comparisons = purchase_amount_comparisons(follow_up_history, result.active_metrics.anchor_date)
+    comparisons = health.purchase_amount_comparisons(follow_up_history, result.active_metrics.anchor_date)
     comparisons_by_code = comparisons.set_index("Customer Code").to_dict("index") if not comparisons.empty else {}
     for _, row in result.follow_up.iterrows():
         with st.container(border=True):
@@ -374,7 +365,7 @@ else:
 
 section_header("客户健康 KPI", "按核心经营状态、风险诊断分层展示。")
 active = result.active_metrics
-if anchor.to_period("M") < pd.Timestamp(NEW_CUSTOMER_START_DATE).to_period("M"):
+if anchor.to_period("M") < pd.Timestamp(health.NEW_CUSTOMER_START_DATE).to_period("M"):
     new_customer_text = "自 2026-07 起统计"
 else:
     new_customer_text = f"{len(result.new_customers):,}"
@@ -435,7 +426,7 @@ if risk_table.empty:
     st.info("当前没有风险客户。")
 else:
     filter_cols = st.columns(4)
-    priority_options = sorted(risk_table["风险等级"].dropna().unique().tolist(), key=lambda item: PRIORITY_ORDER.get(item, 9))
+    priority_options = sorted(risk_table["风险等级"].dropna().unique().tolist(), key=lambda item: health.PRIORITY_ORDER.get(item, 9))
     risk_type_options = sorted(set("；".join(risk_table["风险类型"].dropna().astype(str)).split("；")))
     type_options = sorted(risk_table["Customer Type"].fillna("未分类").astype(str).unique().tolist())
     abc_options = sorted(risk_table["ABC Class"].fillna("未分类").astype(str).unique().tolist())
@@ -456,7 +447,7 @@ else:
     sort_label = st.selectbox("排序", list(sort_options.keys()))
 
     filtered_risk = risk_table.copy()
-    filtered_risk["_priority_order"] = filtered_risk["风险等级"].map(PRIORITY_ORDER).fillna(9)
+    filtered_risk["_priority_order"] = filtered_risk["风险等级"].map(health.PRIORITY_ORDER).fillna(9)
     filtered_risk = filtered_risk[filtered_risk["风险等级"].isin(selected_priority)]
     filtered_risk = filtered_risk[filtered_risk["Customer Type"].fillna("未分类").astype(str).isin(selected_types)]
     filtered_risk = filtered_risk[filtered_risk["ABC Class"].fillna("未分类").astype(str).isin(selected_abc)]
@@ -519,7 +510,7 @@ else:
             )
 
 st.subheader("新客户名单")
-if anchor.to_period("M") < pd.Timestamp(NEW_CUSTOMER_START_DATE).to_period("M"):
+if anchor.to_period("M") < pd.Timestamp(health.NEW_CUSTOMER_START_DATE).to_period("M"):
     st.info("新客户自 2026-07 起统计。")
 elif result.new_customers.empty:
     st.info("当前分析月份暂无新客户。")
